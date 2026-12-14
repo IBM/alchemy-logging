@@ -72,7 +72,7 @@ def test_nested_context_and_exception(capture):
 
 def test_filtered_channel_and_message_precedence(capture):
     stream, channel = capture
-    with alog.log_context(trace_id="scope", level="wrong", args=["wrong"]):
+    with alog.log_context(trace_id="scope"):
         channel.info({"message": "explicit", "trace_id": "message"})
         alog.use_channel("REQUEST_FILTER").debug("<REQ123I>", "value %s", 7)
     explicit, coded = records(stream)
@@ -82,6 +82,36 @@ def test_filtered_channel_and_message_precedence(capture):
     assert coded["log_code"] == "<REQ123I>"
     assert coded["level"] == "debug"
     assert "args" not in coded
+
+
+def test_reserved_metadata_is_ignored_and_warned(capture):
+    stream, channel = capture
+    native = vars(logging.LogRecord("", logging.INFO, "", 0, "", (), None))
+    reserved = {key: "rejected-value" for key in native}
+    reserved.update(
+        asctime="rejected-value",
+        message="rejected-value",
+        level="rejected-value",
+        taskName="rejected-value",
+        _alog_context="rejected-value",
+    )
+    with alog.log_context(trace_id="parent"):
+        with alog.log_context(**reserved, operation="lookup"):
+            channel.info("request")
+        channel.info("restored")
+    warning, request, restored = records(stream)
+    assert warning["level"] == "warning"
+    assert "levelname" in warning["message"]
+    assert "args" in warning["message"]
+    assert "rejected-value" not in warning["message"]
+    assert request["message"] == "request"
+    assert request["level"] == "info"
+    assert request["trace_id"] == "parent"
+    assert request["operation"] == "lookup"
+    assert all(request.get(key) != "rejected-value" for key in reserved)
+    assert "levelname" not in request and "pathname" not in request
+    assert restored["trace_id"] == "parent"
+    assert "operation" not in restored
 
 
 def test_nested_threads(capture):
@@ -190,8 +220,17 @@ def test_record_context_survives_deferred_formatting(capture):
         default_level="info", formatter="json", handler_generator=DeferredHandler
     )
     channel = alog.use_channel("REQUEST_TEST")
+    channel.info("unscoped")
     with alog.log_context(trace_id="original"):
         channel.info("deferred")
     with alog.log_context(trace_id="unrelated"):
-        formatted = alog.AlogJsonFormatter().format(captured[0])
-    assert json.loads(formatted)["trace_id"] == "original"
+        formatter = alog.AlogJsonFormatter()
+        unscoped = json.loads(formatter.format(captured[0]))
+        scoped = json.loads(formatter.format(captured[1]))
+        unsnapshotted = logging.LogRecord(
+            "direct", logging.INFO, "", 0, "direct", (), None
+        )
+        direct = json.loads(formatter.format(unsnapshotted))
+    assert "trace_id" not in unscoped
+    assert scoped["trace_id"] == "original"
+    assert direct["trace_id"] == "unrelated"

@@ -49,11 +49,12 @@ _log_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
     "alog_log_context", default=None
 )
 
-# Context must not replace the formatter's built-in fields or control values.
+# Reserve both Alog's output fields and native logging.LogRecord attributes.
 _CONTEXT_RESERVED_FIELDS = frozenset(
     ("channel", "level", "timestamp", "message", "exception", "num_indent",
-     "thread_id", "process", "args", "log_code", "duration")
-)
+     "thread_id", "process", "args", "log_code", "duration", "asctime",
+     "_alog_context", "taskName")
+) | frozenset(vars(logging.LogRecord("", logging.NOTSET, "", 0, "", (), None)))
 
 
 @contextmanager
@@ -61,8 +62,14 @@ def log_context(**metadata: Any):
     """Add log metadata for this scope, restoring the parent on exit.
 
     Nested scopes inherit metadata and may override individual keys.
-    Values must be JSON serializable. Built-in formatter fields are reserved.
+    Values must be JSON serializable. Built-in formatter and LogRecord fields
+    are reserved; attempts to use them are ignored with a warning.
     """
+    reserved = sorted(_CONTEXT_RESERVED_FIELDS.intersection(metadata))
+    if reserved:
+        logging.warning(
+            "Ignoring reserved log context metadata keys: %s", ", ".join(reserved)
+        )
     current = dict(_log_context.get() or {})
     current.update(
         (key, value) for key, value in metadata.items()
@@ -79,7 +86,8 @@ def bind_log_context(func: Callable) -> Callable:
     """Capture log metadata for a synchronous callable submitted to a worker.
 
     Each invocation restores the worker's previous context even on exception.
-    Bind at submission time, not when the worker starts.
+    Bind at every submission or child-thread creation boundary, not when the
+    worker starts.
     """
     captured = dict(_log_context.get() or {})
 
@@ -103,9 +111,8 @@ class _LogContextFilter(logging.Filter):
 
 
 def _record_context(record: logging.LogRecord) -> Dict[str, Any]:
-    return getattr(record, "_alog_context", None) or (
-        {} if hasattr(record, "_alog_context") else _log_context.get() or {}
-    )
+    ctx = getattr(record, "_alog_context", None)
+    return ctx if ctx is not None else (_log_context.get() or {})
 
 
 ## Formatters ##################################################################

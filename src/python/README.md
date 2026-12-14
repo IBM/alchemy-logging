@@ -115,7 +115,9 @@ with alog.log_context(trace_id="request-123"):
 
 Nested scopes inherit fields and restore their parent on exit, including when
 an exception occurs. Values must be JSON serializable. Explicit per-message
-dictionary fields take precedence; built-in formatting fields are reserved.
+dictionary fields take precedence. Built-in formatting fields and native
+`logging.LogRecord` attributes are reserved; reserved metadata keys are ignored
+and reported with a warning.
 Pretty formatting includes metadata when configured with
 `AlogPrettyFormatter(include_metadata=True)`.
 
@@ -133,8 +135,11 @@ with ThreadPoolExecutor() as executor:
 ```
 
 The bound callable restores the worker's previous context after each call.
-Use the same binding when starting a child thread from another thread.
-Arbitrary thread creation does not implicitly inherit metadata.
+Call `bind_log_context` at **every** thread creation or worker-pool submission
+boundary, including when a bound worker starts its own child threads or submits
+more work. Binding a parent does not automatically bind its descendants.
+Alchemy Logging does not provide automatic context propagation to arbitrary
+threads; explicit binding is required for reliable propagation across threads.
 
 ### Log Contexts
 One of the most common uses for logging is to note events when a certain block of code executes. To facilitate this, `alog` has the concept of log contexts. The two primary contexts that `alog` supports are:
