@@ -329,6 +329,8 @@ func (p StdLogFormatter) makeHeader(e LogEntry) string {
 
 // FormatEntry - Format an entry using go's log package
 func (p StdLogFormatter) FormatEntry(e LogEntry) []string {
+	std.mutex.RLock()
+	defer std.mutex.RUnlock()
 	header := p.makeHeader(e)
 	body := fmt.Sprintf(e.Format, e.Expansion...)
 	out := []string{}
@@ -357,6 +359,8 @@ type JSONLogFormatter struct{}
 
 // FormatEntry - Implementation of the creation of the log string
 func (p JSONLogFormatter) FormatEntry(e LogEntry) []string {
+	std.mutex.RLock()
+	defer std.mutex.RUnlock()
 
 	// Set up the output json struct
 	outMap := map[string]interface{}{}
