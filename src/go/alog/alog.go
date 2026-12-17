@@ -229,7 +229,14 @@ type scopedLoggerImpl struct {
 func (cfg *alogger) fnLogImpl(depth int, channel LogChannel, level LogLevel, format string, v ...interface{}) ScopedLogger {
 	pc, _, _, _ := runtime.Caller(depth)
 	name := runtime.FuncForPC(pc).Name()
-	if !cfg.fullFuncSig {
+
+	// Snapshot the config while holding the lock, then release it before
+	// LogScope below acquires the lock itself.
+	cfg.mutex.RLock()
+	fullFuncSig := cfg.fullFuncSig
+	cfg.mutex.RUnlock()
+
+	if !fullFuncSig {
 		parts := strings.Split(name, ".")
 		name = parts[len(parts)-1]
 	}
