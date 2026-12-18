@@ -246,6 +246,12 @@ type DynamicLogConfig struct {
 
 // ConfigureDynamicLogging - Set up global logging for runtime-dynamic logging
 //
+// NOTE: Calls to this function are serialized with other dynamic configuration
+// calls, but they are not coordinated with direct calls to Config,
+// ConfigChannel, ResetDefaults, or the other configuration setters. Avoid
+// changing configuration directly while a temporary dynamic adjustment is
+// active, since the timeout rollback may overwrite those changes.
+//
 // NOTE: Errors from this function may be the result of bad user input, or may
 //  be caused by attempting to call it when another temporary configuration is
 //  active. To determine the type of the error, look for the string 'USER:' at

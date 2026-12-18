@@ -222,6 +222,29 @@ func Test_Alog_Channel(t *testing.T) {
 }
 
 ////
+// Channel Map Copies - Ensure configuration maps are not aliased by the logger
+//
+// 1) Configure with a caller-owned map and mutate it
+//  -> Internal configuration is unchanged
+// 2) Mutate the map returned by GetChannelMap
+//  -> Internal configuration is unchanged
+////
+func Test_Alog_ChannelMapCopies(t *testing.T) {
+
+	cm := ChannelMap{"TEST": INFO}
+	Config(DEBUG, cm)
+	defer ResetDefaults()
+
+	// Mutating the caller's map must not change the logger config
+	cm["TEST"] = ERROR
+	assert.True(t, ValidateChannelMap(GetChannelMap(), ChannelMap{"TEST": INFO}))
+
+	// Mutating the returned map must not change the logger config
+	GetChannelMap()["TEST"] = ERROR
+	assert.True(t, ValidateChannelMap(GetChannelMap(), ChannelMap{"TEST": INFO}))
+}
+
+////
 // Goroutine ID - Ensure that logging with a goroutine ID works
 //
 // 1) Configure with goroutine enabled

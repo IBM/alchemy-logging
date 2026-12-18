@@ -40,29 +40,34 @@ import (
 ////////////////////////////////////////////////////////////////////////////////
 
 // TestWriter - Writer implementation that will keep track of log lines
+//
+// NOTE: The pointer receiver is required. The logger only holds a read lock
+// while writing, so concurrent goroutines may call Write at the same time and
+// must share the same mutex. With a value receiver, every call copied the
+// mutex and concurrent appends could drop entries.
 type TestWriter struct {
 	mu      sync.Mutex
 	entries *[]string
 }
 
-func (w TestWriter) Write(p []byte) (int, error) {
+func (w *TestWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	n, err := os.Stderr.Write(p)
-	*w.entries = append(*(w.entries), string(p))
-	w.mu.Unlock()
+	*w.entries = append(*w.entries, string(p))
 	return n, err
 }
 
 // ConfigStdLogWriter - Helper to configure test writer to capture Std log lines
 func ConfigStdLogWriter(entries *[]string) {
-	SetWriter(TestWriter{entries: entries})
+	SetWriter(&TestWriter{entries: entries})
 	UseStdLogFormatter()
 }
 
 // ConfigJSONLogWriter - Helper to configure test writer to capture json log
 // lines
 func ConfigJSONLogWriter(entries *[]string) {
-	SetWriter(TestWriter{entries: entries})
+	SetWriter(&TestWriter{entries: entries})
 	UseJSONLogFormatter()
 }
 

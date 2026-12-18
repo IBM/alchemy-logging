@@ -229,7 +229,14 @@ type scopedLoggerImpl struct {
 func (cfg *alogger) fnLogImpl(depth int, channel LogChannel, level LogLevel, format string, v ...interface{}) ScopedLogger {
 	pc, _, _, _ := runtime.Caller(depth)
 	name := runtime.FuncForPC(pc).Name()
-	if !cfg.fullFuncSig {
+
+	// Snapshot the config while holding the lock, then release it before
+	// LogScope below acquires the lock itself.
+	cfg.mutex.RLock()
+	fullFuncSig := cfg.fullFuncSig
+	cfg.mutex.RUnlock()
+
+	if !fullFuncSig {
 		parts := strings.Split(name, ".")
 		name = parts[len(parts)-1]
 	}
@@ -322,6 +329,8 @@ func (p StdLogFormatter) makeHeader(e LogEntry) string {
 
 // FormatEntry - Format an entry using go's log package
 func (p StdLogFormatter) FormatEntry(e LogEntry) []string {
+	std.mutex.RLock()
+	defer std.mutex.RUnlock()
 	header := p.makeHeader(e)
 	body := fmt.Sprintf(e.Format, e.Expansion...)
 	out := []string{}
@@ -350,6 +359,8 @@ type JSONLogFormatter struct{}
 
 // FormatEntry - Implementation of the creation of the log string
 func (p JSONLogFormatter) FormatEntry(e LogEntry) []string {
+	std.mutex.RLock()
+	defer std.mutex.RUnlock()
 
 	// Set up the output json struct
 	outMap := map[string]interface{}{}
@@ -385,6 +396,9 @@ func (p JSONLogFormatter) FormatEntry(e LogEntry) []string {
 //-- Public Config Methods -----------------------------------------------------
 
 // SetFormatter - Set the LogFormatter instance to use
+//
+// The formatter must be safe for concurrent use because multiple goroutines
+// may call FormatEntry at the same time.
 func SetFormatter(f LogFormatter) {
 	std.mutex.Lock()
 	std.formatter = f
@@ -461,8 +475,21 @@ func DisableFullFuncSig() {
 func Config(defaultLevel LogLevel, channelMap ChannelMap) {
 	std.mutex.Lock()
 	std.defaultLevel = defaultLevel
-	std.channelMap = channelMap
+	std.channelMap = copyChannelMap(channelMap)
 	std.mutex.Unlock()
+}
+
+// Copy a channel map so that the caller and the logger do not share mutable
+// state.
+func copyChannelMap(channelMap ChannelMap) ChannelMap {
+	if nil == channelMap {
+		return nil
+	}
+	copied := make(ChannelMap, len(channelMap))
+	for channel, level := range channelMap {
+		copied[channel] = level
+	}
+	return copied
 }
 
 // SetMaxChannelLen - Set the truncation length for channel headers
@@ -487,6 +514,9 @@ func UseStdLogFormatter() {
 }
 
 // SetWriter - Set the io.Writer object to use
+//
+// The writer must be safe for concurrent use because multiple goroutines may
+// call Write at the same time.
 func SetWriter(w io.Writer) {
 	std.mutex.Lock()
 	std.writer = w
@@ -507,23 +537,36 @@ func Log(channel LogChannel, level LogLevel, format string, v ...interface{}) {
 	Printf(channel, level, format, v...)
 }
 
+// Write formatted entries to the configured output. This must be called without
+// holding std.mutex because built-in formatters acquire the read lock
+// themselves.
+func writeLogEntries(formatter LogFormatter, writer io.Writer, entry LogEntry) {
+	for _, m := range formatter.FormatEntry(entry) {
+		writer.Write([]byte(m))
+	}
+}
+
 // Printf - The standard Printf function. This wraps log.Printf
 func Printf(channel LogChannel, level LogLevel, format string, v ...interface{}) {
 	std.mutex.RLock()
-	if std.isEnabled(channel, level) {
-		for _, m := range std.formatter.FormatEntry(LogEntry{
-			Channel:     channel,
-			Level:       level,
-			Format:      format,
-			Expansion:   v,
-			NIndent:     std.getIndentCount(),
-			Timestamp:   time.Now().UTC(),
-			Servicename: std.serviceName,
-		}) {
-			std.writer.Write([]byte(m))
-		}
+	if !std.isEnabled(channel, level) {
+		std.mutex.RUnlock()
+		return
+	}
+	formatter := std.formatter
+	writer := std.writer
+	entry := LogEntry{
+		Channel:     channel,
+		Level:       level,
+		Format:      format,
+		Expansion:   v,
+		NIndent:     std.getIndentCount(),
+		Timestamp:   time.Now().UTC(),
+		Servicename: std.serviceName,
 	}
 	std.mutex.RUnlock()
+
+	writeLogEntries(formatter, writer, entry)
 }
 
 // Fatalf - The standard Fatalf function. This wraps log.Fatalf
@@ -534,59 +577,76 @@ func Fatalf(channel LogChannel, level LogLevel, format string, v ...interface{})
 
 // Panicf - The standard Panicf function. This wraps log.Panicf
 func Panicf(channel LogChannel, level LogLevel, format string, v ...interface{}) {
-	msg := ""
 	std.mutex.RLock()
-	if std.isEnabled(channel, level) {
-		msg = strings.Join(std.formatter.FormatEntry(LogEntry{
-			Channel:     channel,
-			Level:       level,
-			Format:      format,
-			Expansion:   v,
-			NIndent:     std.getIndentCount(),
-			Timestamp:   time.Now().UTC(),
-			Servicename: std.serviceName,
-		}), "\n")
+	if !std.isEnabled(channel, level) {
+		std.mutex.RUnlock()
+		panic("")
+	}
+	formatter := std.formatter
+	entry := LogEntry{
+		Channel:     channel,
+		Level:       level,
+		Format:      format,
+		Expansion:   v,
+		NIndent:     std.getIndentCount(),
+		Timestamp:   time.Now().UTC(),
+		Servicename: std.serviceName,
 	}
 	std.mutex.RUnlock()
-	panic(msg)
+
+	panic(strings.Join(formatter.FormatEntry(entry), "\n"))
 }
 
 // LogMap - Log a structured map entry
+//
+// The mapData map must not be mutated concurrently while this call is in
+// progress.
 func LogMap(channel LogChannel, level LogLevel, mapData map[string]interface{}) {
 	std.mutex.RLock()
-	if std.isEnabled(channel, level) {
-		for _, m := range std.formatter.FormatEntry(LogEntry{
-			Channel:     channel,
-			Level:       level,
-			MapData:     mapData,
-			NIndent:     std.getIndentCount(),
-			Timestamp:   time.Now().UTC(),
-			Servicename: std.serviceName,
-		}) {
-			std.writer.Write([]byte(m))
-		}
+	if !std.isEnabled(channel, level) {
+		std.mutex.RUnlock()
+		return
+	}
+	formatter := std.formatter
+	writer := std.writer
+	entry := LogEntry{
+		Channel:     channel,
+		Level:       level,
+		MapData:     mapData,
+		NIndent:     std.getIndentCount(),
+		Timestamp:   time.Now().UTC(),
+		Servicename: std.serviceName,
 	}
 	std.mutex.RUnlock()
+
+	writeLogEntries(formatter, writer, entry)
 }
 
 // LogWithMap - Log a message with additional structured map data
+//
+// The mapData map must not be mutated concurrently while this call is in
+// progress.
 func LogWithMap(channel LogChannel, level LogLevel, mapData map[string]interface{}, format string, v ...interface{}) {
 	std.mutex.RLock()
-	if std.isEnabled(channel, level) {
-		for _, m := range std.formatter.FormatEntry(LogEntry{
-			Channel:     channel,
-			Level:       level,
-			Format:      format,
-			Expansion:   v,
-			MapData:     mapData,
-			NIndent:     std.getIndentCount(),
-			Timestamp:   time.Now().UTC(),
-			Servicename: std.serviceName,
-		}) {
-			std.writer.Write([]byte(m))
-		}
+	if !std.isEnabled(channel, level) {
+		std.mutex.RUnlock()
+		return
+	}
+	formatter := std.formatter
+	writer := std.writer
+	entry := LogEntry{
+		Channel:     channel,
+		Level:       level,
+		Format:      format,
+		Expansion:   v,
+		MapData:     mapData,
+		NIndent:     std.getIndentCount(),
+		Timestamp:   time.Now().UTC(),
+		Servicename: std.serviceName,
 	}
 	std.mutex.RUnlock()
+
+	writeLogEntries(formatter, writer, entry)
 }
 
 //-- Convenience Methods -------------------------------------------------------
@@ -700,7 +760,7 @@ func GetDefaultLevel() LogLevel {
 func GetChannelMap() ChannelMap {
 	std.mutex.RLock()
 	defer std.mutex.RUnlock()
-	return std.channelMap
+	return copyChannelMap(std.channelMap)
 }
 
 // GetChannelHeaderLen - Get the configured channel header length
@@ -775,6 +835,9 @@ func LevelToHumanString(level LogLevel) string {
 
 // PrintConfig - Create a string representation of the current configuration
 func PrintConfig() string {
+	std.mutex.RLock()
+	defer std.mutex.RUnlock()
+
 	s := fmt.Sprintf("Default Level: %s\n", levelToHeaderString(std.defaultLevel))
 	s += fmt.Sprintf("Channel Map:\n")
 	for k, v := range std.channelMap {
