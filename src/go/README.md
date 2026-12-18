@@ -175,6 +175,15 @@ In addition to the standard configuration for default level and filters, there a
 
 1. `UseJSONLogFormatter`: This function switches the formatter from standard pretty-printing to a key/value JSON format. This is particularly useful when logs are being sent to a collection server such as Logmet.
 
+## Thread Safety
+The built-in logger is safe for concurrent logging from multiple goroutines, and configuration access is synchronized. Callers must still uphold these contracts:
+
+1. Custom `io.Writer` instances passed to `SetWriter` and custom `LogFormatter` instances passed to `SetFormatter` must be safe for concurrent use. Multiple goroutines may call `Write` or `FormatEntry` at the same time.
+
+1. Maps passed to `LogMap` or `LogWithMap` must not be mutated by the caller while the log call is in progress.
+
+1. Temporary dynamic reconfiguration through `ConfigureDynamicLogging` or `DynamicHandler` is serialized with other dynamic changes, but not with direct configuration calls such as `Config`, `ConfigChannel`, or `ResetDefaults`. Avoid mixing the two while a timeout-based adjustment is active, since the timeout rollback can overwrite direct changes made in the meantime.
+
 # Alog Extras
 In addition to the core functionality, a number of convenient extras come along with the `alog` package to help with common usage patterns.
 
