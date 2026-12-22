@@ -33,6 +33,8 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Type, Union
 
@@ -40,6 +42,78 @@ if TYPE_CHECKING:
     from .protocols import ALogLoggerProtocol
 
 _Level = Union[int, str]
+
+## Request-scoped metadata #####################################################
+
+_log_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
+    "alog_log_context", default=None
+)
+
+# Reserve both Alog's output fields and native logging.LogRecord attributes.
+_CONTEXT_RESERVED_FIELDS = frozenset(
+    ("channel", "level", "timestamp", "message", "exception", "num_indent",
+     "thread_id", "process", "args", "log_code", "duration", "asctime",
+     "_alog_context", "taskName")
+) | frozenset(vars(logging.LogRecord("", logging.NOTSET, "", 0, "", (), None)))
+
+
+@contextmanager
+def log_context(**metadata: Any):
+    """Add log metadata for this scope, restoring the parent on exit.
+
+    Nested scopes inherit metadata and may override individual keys.
+    Values must be JSON serializable. Built-in formatter and LogRecord fields
+    are reserved; attempts to use them are ignored with a warning.
+    """
+    reserved = sorted(_CONTEXT_RESERVED_FIELDS.intersection(metadata))
+    if reserved:
+        logging.warning(
+            "Ignoring reserved log context metadata keys: %s", ", ".join(reserved)
+        )
+    current = dict(_log_context.get() or {})
+    current.update(
+        (key, value) for key, value in metadata.items()
+        if key not in _CONTEXT_RESERVED_FIELDS
+    )
+    token = _log_context.set(current)
+    try:
+        yield
+    finally:
+        _log_context.reset(token)
+
+
+def bind_log_context(func: Callable) -> Callable:
+    """Capture log metadata for a synchronous callable submitted to a worker.
+
+    Each invocation restores the worker's previous context even on exception.
+    Bind at every submission or child-thread creation boundary, not when the
+    worker starts.
+    """
+    captured = dict(_log_context.get() or {})
+
+    @functools.wraps(func)
+    def wrapped(*args, **kwargs):
+        token = _log_context.set(captured)
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _log_context.reset(token)
+
+    return wrapped
+
+
+class _LogContextFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Snapshot at emission, before a handler can defer formatting.
+        if not hasattr(record, "_alog_context"):
+            record._alog_context = dict(_log_context.get() or {})  # type: ignore
+        return True
+
+
+def _record_context(record: logging.LogRecord) -> Dict[str, Any]:
+    ctx = getattr(record, "_alog_context", None)
+    return ctx if ctx is not None else (_log_context.get() or {})
+
 
 ## Formatters ##################################################################
 
@@ -198,6 +272,10 @@ class AlogJsonFormatter(AlogFormatterBase):
             else:
                 log_record["message"] = str(record_args)
 
+        # Explicit log fields take precedence over inherited metadata.
+        for key, value in _record_context(record).items():
+            log_record.setdefault(key, value)
+
         return json.dumps(log_record, sort_keys=True)
 
 
@@ -259,24 +337,25 @@ class AlogPrettyFormatter(AlogFormatterBase):
         timestamp [CHANL:LEVL] message
         """
         # Extract special values from the message if it's a dict
-        metadata = None
+        metadata = dict(_record_context(record))
         if isinstance(record.msg, dict):
-            if "message" in record.msg:
-                message = record.msg.pop("message")
-                args = record.msg.pop("args", None)
+            message_data = dict(record.msg)
+            if "message" in message_data:
+                message = message_data.pop("message")
+                args = message_data.pop("args", None)
                 if args:
                     message = message % args
                 record.message = message
-            if "log_code" in record.msg:
-                record.log_code = record.msg.pop("log_code")
-            metadata = record.msg
+            if "log_code" in message_data:
+                record.log_code = message_data.pop("log_code")
+            metadata.update(message_data)
         else:
             record.message = record.getMessage()
 
         # Add metadata if present
         if not hasattr(record, "message"):
             record.message = ""
-        if self.include_metadata and metadata is not None and len(metadata) > 0:
+        if self.include_metadata and metadata:
             if len(record.message) > 0:
                 record.message = json.dumps(metadata)+" "+record.message
             else:
@@ -618,6 +697,7 @@ def configure(
     # Add the formatter
     handler = handler_generator()
     handler.setFormatter(g_alog_formatter)
+    handler.addFilter(_LogContextFilter())
     logging.root.addHandler(handler)
 
     # Set default level
@@ -649,6 +729,7 @@ def configure(
 
         handler = handler_generator()
         handler.setFormatter(g_alog_formatter)
+        handler.addFilter(_LogContextFilter())
         handler.setLevel(level)
         lgr = logging.getLogger(chan)
         lgr.setLevel(level)
