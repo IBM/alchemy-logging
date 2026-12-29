@@ -291,6 +291,8 @@ type StdLogFormatter struct{}
 
 // Generate the header
 func (p StdLogFormatter) makeHeader(e LogEntry) string {
+	std.mutex.RLock()
+	defer std.mutex.RUnlock()
 
 	// Format the timestamp
 	tsStr := std.formatTimestamp(e.Timestamp)
@@ -329,8 +331,6 @@ func (p StdLogFormatter) makeHeader(e LogEntry) string {
 
 // FormatEntry - Format an entry using go's log package
 func (p StdLogFormatter) FormatEntry(e LogEntry) []string {
-	std.mutex.RLock()
-	defer std.mutex.RUnlock()
 	header := p.makeHeader(e)
 	body := fmt.Sprintf(e.Format, e.Expansion...)
 	out := []string{}
@@ -359,8 +359,7 @@ type JSONLogFormatter struct{}
 
 // FormatEntry - Implementation of the creation of the log string
 func (p JSONLogFormatter) FormatEntry(e LogEntry) []string {
-	std.mutex.RLock()
-	defer std.mutex.RUnlock()
+	enableGID := GIDEnabled()
 
 	// Set up the output json struct
 	outMap := map[string]interface{}{}
@@ -379,7 +378,7 @@ func (p JSONLogFormatter) FormatEntry(e LogEntry) []string {
 	outMap["service_name"] = e.Servicename
 
 	// Add gid if enabled
-	if std.enableGID {
+	if enableGID {
 		outMap["thread_id"] = getGID()
 	}
 
