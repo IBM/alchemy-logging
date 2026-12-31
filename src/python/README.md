@@ -101,6 +101,46 @@ ch.debug({"foo": "bar"})
 
 When a `dict` is logged with the `json` formatter enabled, all key/value pairs are added as key/value pairs under the top-level `message` key.
 
+### Request-scoped metadata
+
+Use `alog.log_context` to include request metadata (such as a trace ID) in
+every JSON log record emitted within a scope, regardless of channel:
+
+```python
+with alog.log_context(trace_id="request-123"):
+    log.info("Handling request")
+    with alog.log_context(operation="lookup"):
+        log.info("Looking up record")
+```
+
+Nested scopes inherit fields and restore their parent on exit, including when
+an exception occurs. Values must be JSON serializable. Explicit per-message
+dictionary fields take precedence. Built-in formatting fields and native
+`logging.LogRecord` attributes are reserved; reserved metadata keys are ignored
+and reported with a warning.
+Pretty formatting includes metadata when configured with
+`AlogPrettyFormatter(include_metadata=True)`.
+
+Async tasks inherit context through Python's context variables. For synchronous
+work submitted to a thread or a reused worker pool, explicitly capture the
+request context at the submission boundary:
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+
+with ThreadPoolExecutor() as executor:
+    with alog.log_context(trace_id="request-123"):
+        future = executor.submit(alog.bind_log_context(log.info), "Worker log")
+    future.result()
+```
+
+The bound callable restores the worker's previous context after each call.
+Call `bind_log_context` at **every** thread creation or worker-pool submission
+boundary, including when a bound worker starts its own child threads or submits
+more work. Binding a parent does not automatically bind its descendants.
+Alchemy Logging does not provide automatic context propagation to arbitrary
+threads; explicit binding is required for reliable propagation across threads.
+
 ### Log Contexts
 One of the most common uses for logging is to note events when a certain block of code executes. To facilitate this, `alog` has the concept of log contexts. The two primary contexts that `alog` supports are:
 
