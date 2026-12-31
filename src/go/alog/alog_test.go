@@ -993,3 +993,40 @@ func Test_Alog_Parallel_FnLog(t *testing.T) {
 	f2()
 	f1()
 }
+
+type reconfiguringValue string
+
+func (v reconfiguringValue) String() string {
+	SetServiceName(string(v))
+	return "formatted"
+}
+
+func (v reconfiguringValue) MarshalJSON() ([]byte, error) {
+	SetServiceName(string(v))
+	return []byte(`"marshaled"`), nil
+}
+
+func Test_Alog_FormatterReconfiguration(t *testing.T) {
+	value := reconfiguringValue(GetServiceName())
+	entry := LogEntry{
+		Level:     INFO,
+		Format:    "%s",
+		Expansion: []interface{}{value},
+		MapData:   map[string]interface{}{"key": value},
+	}
+
+	t.Run("text", func(t *testing.T) {
+		lines := StdLogFormatter{}.FormatEntry(entry)
+		if assert.Len(t, lines, 2) {
+			assert.Contains(t, lines[0], "formatted\n")
+			assert.Contains(t, lines[1], "key: formatted\n")
+		}
+	})
+	t.Run("json", func(t *testing.T) {
+		lines := JSONLogFormatter{}.FormatEntry(entry)
+		if assert.Len(t, lines, 1) {
+			assert.Contains(t, lines[0], `"message":"formatted"`)
+			assert.Contains(t, lines[0], `"key":"marshaled"`)
+		}
+	})
+}
